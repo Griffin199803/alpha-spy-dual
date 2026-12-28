@@ -1,0 +1,7 @@
+alpaca-py
+pandas
+numpy
+requests
+streamlit
+plotly
+tzdata
