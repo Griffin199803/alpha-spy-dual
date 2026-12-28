@@ -1,0 +1,57 @@
+name: Alpha-SPY Dual Engine Bot
+
+on:
+  schedule:
+    # 覆盖全年美东 09:00-16:50（兼容夏令时和冬令时），每 10 分钟检查一次
+    # 精确命中 :00 和 :30（含 09:00 提醒、10:30-15:00 2C 判定、15:30 清仓、16:10 盘后预告）
+    - cron: "*/10 13-21 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      send_test:
+        description: "发送一条 Telegram 测试消息"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: alpha-spy-dual
+  cancel-in-progress: false
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run Alpha-SPY dual engine bot
+        env:
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ACCOUNT_CAPITAL: ${{ secrets.ACCOUNT_CAPITAL }}
+          SEND_TEST: ${{ github.event.inputs.send_test || 'false' }}
+        run: python bot.py
+
+      - name: Save state.json if updated
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          if [ -f state.json ] && [ -n "$(git status --porcelain state.json)" ]; then
+            git add state.json
+            git commit -m "chore: update state [skip ci]"
+            git push
+          fi
