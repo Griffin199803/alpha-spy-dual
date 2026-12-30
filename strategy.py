@@ -14,6 +14,8 @@ TARGET_ANN_VOL = 0.20
 MAX_LEVERAGE = 2.0
 TP_2C = 0.008             # 2C 止盈 +0.8%
 SL_2C = 0.004             # 2C 止损 -0.4%
+MACD_FAST = 12            # 2C 动能滤网：经典 30m MACD(12, 26) DIF > 0
+MACD_SLOW = 26
 RSI2_THRESHOLD = 10.0     # 3A 买入阈值：日线 RSI(2) < 10
 
 
@@ -30,7 +32,7 @@ def _compute_rsi2(close_s: pd.Series) -> pd.Series:
 
 
 def fetch_spy_data(api_key: str, secret_key: str):
-    """拉取近 150 个自然日 SPY 5m 数据（足够稳定预热 RSI(2)、SMA5 与 14日通道）"""
+    """拉取近 150 个自然日 SPY 5m 数据（足够稳定预热 RSI(2)、SMA5、14日通道与 30m MACD）"""
     now_ny = datetime.now(NY_TZ)
     client = StockHistoricalDataClient(api_key, secret_key)
     req = StockBarsRequest(
@@ -64,6 +66,11 @@ def fetch_spy_data(api_key: str, secret_key: str):
 
     df30_done["Date"] = df30_done.index.date
     df30_done["Time"] = df30_done.index.strftime("%H:%M")
+
+    # 30m MACD(12, 26) 快线 DIF（在剔除预热行之前计算，与长周期回测口径完全一致）
+    ema_fast = df30_done["Close"].ewm(span=MACD_FAST, adjust=False).mean()
+    ema_slow = df30_done["Close"].ewm(span=MACD_SLOW, adjust=False).mean()
+    df30_done["MACD_DIF"] = ema_fast - ema_slow
 
     # 动态波动率杠杆（严格滞后 1 天防未来函数）
     daily30 = df30_done.groupby("Date").agg(Day_Open=("Open", "first"), Day_Close=("Close", "last"))
@@ -171,7 +178,6 @@ def evaluate_3a(df5_done: pd.DataFrame, account_capital: float, now_ny: datetime
     today_has_bars = today_date in daily_all.index
     latest_price = float(df5_done.iloc[-1]["Close"])
 
-    # 判定今日交易时段内 3A 是否占用了资金（决定今日 2C 是否暂停）
     if is_closed_today and today_has_bars:
         today_3a_holding = pos_during_day.get(today_date, 0) == 1
         today_3a_entry = active_entry
@@ -209,13 +215,11 @@ def evaluate_3a(df5_done: pd.DataFrame, account_capital: float, now_ny: datetime
             today_3a_entry = None
             today_3a_event = None
     else:
-        # 盘前 / 休市日：尚未开盘
         action_target_label = "下一个交易日 09:30 开盘"
         today_3a_holding = next_action in ("BUY_3A", "HOLD_3A")
         today_3a_entry = active_entry
         today_3a_event = None
 
-    # 盘中未收盘前的 RSI(2)/SMA5 实时预估（仅供参考，以 16:00 收盘为准）
     preview_row = None
     if today_has_bars and not is_closed_today:
         tr = daily_all.loc[today_date]
@@ -225,7 +229,6 @@ def evaluate_3a(df5_done: pd.DataFrame, account_capital: float, now_ny: datetime
             "sma5": float(tr["SMA5"]) if pd.notna(tr["SMA5"]) else np.nan,
         }
 
-    # 如果正在持仓，计算当前浮动盈亏
     floating_pnl = None
     floating_ret = None
     hold_days_now = None
@@ -270,7 +273,7 @@ def replay_2c(
     is_today: bool = True,
     paused_by_3a: bool = False,
 ) -> dict:
-    """按 2C 规则（30m 突破 + VWAP + 券商挂单 OCO +0.8%/-0.4% + 15:30 强平）重放指定交易日"""
+    """按 2C+F3a 规则（30m 突破 + VWAP + 30m MACD(12,26) DIF>0 + 券商 OCO +0.8%/-0.4% + 15:30 强平）重放"""
     session_df30 = df30_done[df30_done["Date"].astype(str) == session_date_str].copy()
     session_df5 = df5_done[df5_done.index.strftime("%Y-%m-%d") == session_date_str].copy()
 
@@ -279,6 +282,7 @@ def replay_2c(
             "date": session_date_str,
             "status": "PAUSED_3A" if paused_by_3a else "WAITING",
             "events": [],
+            "macd_dif": None,
             "session_df30": session_df30,
         }
 
@@ -291,6 +295,7 @@ def replay_2c(
     )
     buy_line = float(last30["Upper_Band"])
     vwap = float(last30["VWAP"])
+    macd_dif_now = float(last30["MACD_DIF"])
     lev = float(last30["Vol_Leverage"])
     suggested_shares = int((account_capital * lev) // latest_price)
 
@@ -303,6 +308,7 @@ def replay_2c(
             "latest_bar_time": latest_bar_time,
             "buy_line": buy_line,
             "vwap": vwap,
+            "macd_dif": macd_dif_now,
             "leverage": lev,
             "suggested_shares": suggested_shares,
             "entry": None,
@@ -326,8 +332,9 @@ def replay_2c(
             c30 = float(row30["Close"])
             ub = float(row30["Upper_Band"])
             vw = float(row30["VWAP"])
+            dif_val = float(row30["MACD_DIF"])
             l_val = float(row30["Vol_Leverage"])
-            if c30 > ub and c30 > vw:
+            if c30 > ub and c30 > vw and dif_val > 0.0:
                 entry_px = _get_exec_price(df5_all, slot_end, c30)
                 shares = int((account_capital * l_val) // entry_px)
                 if shares > 0:
@@ -341,13 +348,13 @@ def replay_2c(
                         "leverage": l_val,
                         "tp_price": tp_px,
                         "sl_price": sl_px,
+                        "macd_dif": dif_val,
                     }
                     events.append({"id": f"2C_ENTRY_{slot_end.isoformat()}", "kind": "ENTRY", **entry})
                     pos = 1
                     trades_today = 1
                     break
 
-    # 检查入场后已走完的 5m K线是否触及止盈/止损（同根同时触及按保守的先止损算）
     if pos == 1 and entry is not None:
         sub5 = session_df5[(session_df5.index >= entry["ts"]) & (session_df5.index < eod_cutoff)]
         for b_ts, b in sub5.iterrows():
@@ -391,7 +398,6 @@ def replay_2c(
                 pos = 0
                 break
 
-        # 到达 15:30 未触发 OCO，则尾盘清仓
         if pos == 1 and (not is_today or now_ny >= eod_cutoff):
             exit_px = _get_exec_price(df5_all, eod_cutoff, latest_price)
             pnl = (exit_px - entry["price"]) * entry["shares"]
@@ -429,6 +435,7 @@ def replay_2c(
         "latest_bar_time": latest_bar_time,
         "buy_line": buy_line,
         "vwap": vwap,
+        "macd_dif": macd_dif_now,
         "leverage": lev,
         "suggested_shares": suggested_shares,
         "entry": entry,
