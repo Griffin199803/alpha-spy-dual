@@ -22,7 +22,7 @@ secret_key = get_secret("ALPACA_SECRET_KEY")
 default_capital = float(get_secret("ACCOUNT_CAPITAL", "100000") or "100000")
 
 st.title("📈 Alpha-SPY 双引擎看板")
-st.caption("3A 逢大跌抄底（优先 · 1x） + 2C 日内突破挂 OCO（闲置资金）")
+st.caption("3A 逢大跌抄底（优先 · 1x） + 2C 日内突破（MACD>0 · 挂 OCO）")
 
 if not api_key or not secret_key:
     st.error("尚未配置 Alpaca API Key，请在 Streamlit Cloud 的 Secrets 中填入 ALPACA_API_KEY 和 ALPACA_SECRET_KEY。")
@@ -78,6 +78,12 @@ res_2c = replay_2c(
 # ================= 1. 顶部大白话主指令卡片 =================
 na = res_3a["next_action"]
 sig_d = res_3a["last_done_date"]
+dif_val = res_2c.get("macd_dif")
+dif_badge = (
+    f"`{dif_val:+.2f}`（{'✅ >0 已满足' if dif_val > 0 else '❌ ≤0 暂不追涨'}）"
+    if dif_val is not None
+    else "等待开盘数据"
+)
 
 if na == "BUY_3A":
     st.success(
@@ -125,7 +131,7 @@ else:
         st.info(
             f"### ⚪ 当前模式：3A 空仓 · 2C 待命观望\n\n"
             f"- **3A 抄底条件**：收盘 `RSI(2) < 10`（最近 `{sig_d}` 为 `{res_3a['last_rsi2']:.1f}`）\n"
-            f"- **2C 买入条件（{day_tip}）**：美东 `10:30–15:00` 整点/半点 30m 收盘**同时高于 `${res_2c['buy_line']:.2f}` 和 `${res_2c['vwap']:.2f}`**\n"
+            f"- **2C 买入条件（{day_tip}）**：美东 `10:30–15:00` 整点/半点 30m 收盘**同时高于 `${res_2c['buy_line']:.2f}` 和 `${res_2c['vwap']:.2f}`**，且动能 `30m MACD DIF` {dif_badge}\n"
             f"- **触发建议仓位**：约 **`{res_2c['suggested_shares']} 股`**（杠杆 `{res_2c['leverage']:.2f}x`），买完挂 `+0.8% / -0.4%` OCO 单"
         )
 
@@ -144,9 +150,10 @@ r2c1, r2c2 = st.columns(2)
 r2c1.metric("昨日收盘 / SMA5", f"${res_3a['last_close']:.2f}", f"SMA5: ${res_3a['last_sma5']:.2f}")
 r2c2.metric("2C 买入线 / VWAP", f"${res_2c['buy_line']:.2f}", f"VWAP: ${res_2c['vwap']:.2f}")
 
-# ================= 3. 图表 1：2C 30分钟走势 =================
+# ================= 3. 图表 1：2C 30分钟走势（标题外置，彻底防重叠） =================
 if not res_2c["session_df30"].empty:
     s30 = res_2c["session_df30"]
+    st.markdown(f"**2C 日内走势（{session_date} 美东）**")
     fig2c = go.Figure()
     fig2c.add_trace(go.Scatter(x=s30.index, y=s30["Close"], mode="lines+markers", line=dict(color="#FFFFFF", width=2.2), name="30m收盘"))
     fig2c.add_trace(go.Scatter(x=s30.index, y=s30["Upper_Band"], mode="lines", line=dict(color="#00E676", dash="dash"), name="2C买入线"))
@@ -165,15 +172,15 @@ if not res_2c["session_df30"].empty:
         template="plotly_dark", height=320,
         margin=dict(l=10, r=10, t=38, b=10),
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="center", x=0.5),
-        title=dict(text=f"2C 日内走势 ({session_date} 美东)", x=0.5, font=dict(size=14)),
     )
     st.plotly_chart(fig2c, use_container_width=True, config={"displayModeBar": False})
 
 # ================= 4. 图表 2：近 30 个交易日 3A 日线 + SMA5 =================
 d_tail = res_3a["daily_all"].tail(30)
+st.markdown("**3A 近 30 个交易日日线与 5日均线**")
 fig3a = go.Figure()
-fig3a.add_trace(go.Scatter(x=d_tail.index, y=d_tail["Close"], mode="lines+markers", line=dict(color="#40C4FF", width=2.0), name="SPY 日线收盘"))
-fig3a.add_trace(go.Scatter(x=d_tail.index, y=d_tail["SMA5"], mode="lines", line=dict(color="#FFD740", dash="dash"), name="5日均线 (卖出参考)"))
+fig3a.add_trace(go.Scatter(x=d_tail.index, y=d_tail["Close"], mode="lines+markers", line=dict(color="#40C4FF", width=2.0), name="SPY收盘"))
+fig3a.add_trace(go.Scatter(x=d_tail.index, y=d_tail["SMA5"], mode="lines", line=dict(color="#FFD740", dash="dash"), name="5日均线"))
 
 recent_buys = [t for t in res_3a["closed_trades"] if t["entry_date"] in d_tail.index]
 recent_sells = [t for t in res_3a["closed_trades"] if t["exit_date"] in d_tail.index]
@@ -191,9 +198,8 @@ if recent_sells:
     ))
 fig3a.update_layout(
     template="plotly_dark", height=300,
-    margin=dict(l=10, r=10, t=38, b=10),
+    margin=dict(l=10, r=10, t=42, b=10),
     legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="center", x=0.5),
-    title=dict(text="3A 近 30 个交易日日线与 5日均线", x=0.5, font=dict(size=14)),
 )
 st.plotly_chart(fig3a, use_container_width=True, config={"displayModeBar": False})
 
@@ -214,5 +220,5 @@ with st.expander("📋 查看近期 3A 成交记录"):
 with st.expander("📖 双引擎规则速查（大白话）"):
     st.markdown(
         f"- **3A（逢大跌抄底，优先级最高，1x 无杠杆）**：收盘 `RSI(2) < 10`，次日 `09:30` 开盘买入；任意日收盘高于 `5` 日均线，次日 `09:30` 开盘全部卖出。\n"
-        f"- **2C（闲置资金日内挂单，最高 2x 杠杆）**：仅在 `3A` 空仓日运行；美东 `10:30–15:00` 整点/半点 30m 收盘同时高于买入线和 VWAP 时买入，挂 **OCO 止盈 `+{TP_2C*100:.1f}%` / 止损 `-{SL_2C*100:.1f}%`**，`15:30` 未成交撤单全卖（半日市 `12:30`）。"
+        f"- **2C（闲置资金日内挂单，最高 2x 杠杆）**：仅在 `3A` 空仓日运行；美东 `10:30–15:00` 整点/半点 30m 收盘同时高于买入线和 VWAP，且 **`30m MACD(12,26) DIF > 0`（确认上涨动能为正，过滤弱势假突破）** 时买入，挂 **OCO 止盈 `+{TP_2C*100:.1f}%` / 止损 `-{SL_2C*100:.1f}%`**，`15:30` 未成交撤单全卖（半日市 `12:30`）。"
     )
