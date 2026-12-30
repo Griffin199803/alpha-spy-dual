@@ -1,24 +1,50 @@
+import html
 import json
 import os
+import traceback
+
+import numpy as np
+import pandas as pd
 import requests
 
 from strategy import evaluate_3a, fetch_spy_data, replay_2c
 
 STATE_FILE = "state.json"
 MAX_SENT_IDS = 200
+DASHBOARD_URL = os.getenv(
+    "DASHBOARD_URL",
+    "https://alpha-spy-dual-rp2nmqfv4urrclnqoaxk9j.streamlit.app",
+).strip()
+ACTIONS_URL = "https://github.com/Griffin199803/alpha-spy-dual/actions"
+LOOKBACK_DAYS = 14
+TARGET_ANN_VOL = 0.20
+MAX_LEVERAGE = 2.0
 
 
-def send_telegram(text: str):
+def _default_buttons() -> list:
+    row = []
+    if DASHBOARD_URL:
+        row.append({"text": "📈 打开看板", "url": DASHBOARD_URL})
+    row.append({"text": "⚙️ 运行日志", "url": ACTIONS_URL})
+    return [row]
+
+
+def send_telegram(text: str, silent: bool = False, buttons: list | None = None):
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat_id:
         raise RuntimeError("缺少 TELEGRAM_BOT_TOKEN 或 TELEGRAM_CHAT_ID，请检查 GitHub Secrets。")
+    payload = {
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_notification": silent,
+        "disable_web_page_preview": True,
+    }
+    if buttons:
+        payload["reply_markup"] = {"inline_keyboard": buttons}
     url = f"https://api.telegram.org/bot{token}/sendMessage"
-    resp = requests.post(
-        url,
-        json={"chat_id": chat_id, "text": text, "parse_mode": "HTML"},
-        timeout=15,
-    )
+    resp = requests.post(url, json=payload, timeout=15)
     if resp.status_code != 200:
         raise RuntimeError(f"Telegram 发送失败: {resp.status_code} {resp.text}")
 
@@ -38,24 +64,93 @@ def save_state(state: dict):
         json.dump(state, f, ensure_ascii=False, indent=2)
 
 
-def _push_once(state: dict, event_id: str, message: str):
+def _push_once(state: dict, event_id: str, message: str, silent: bool = False):
     if event_id in state["sent_events"]:
         return
-    send_telegram(message)
+    send_telegram(message, silent=silent, buttons=_default_buttons())
     state["sent_events"].append(event_id)
-    print(f"✅ 已推送 Telegram: {event_id}")
+    mode = "静默" if silent else "响铃"
+    print(f"✅ 已推送 Telegram ({mode}): {event_id}")
 
 
-def main():
+def _estimate_next_2c(df30_done: pd.DataFrame, ref_close: float, capital: float) -> dict:
+    """用最近 14 个交易日的日内波幅，估算下一个交易日平开情况下的 2C 参考突破区间"""
+    slots = df30_done[(df30_done["Time"] >= "10:00") & (df30_done["Time"] <= "14:30")]
+    if slots.empty or ref_close <= 0:
+        return {}
+    sigmas = (
+        slots.groupby("Time")["Abs_Move"]
+        .apply(lambda s: s.tail(LOOKBACK_DAYS).mean() if len(s) >= 5 else np.nan)
+        .dropna()
+    )
+    if sigmas.empty:
+        return {}
+
+    daily_close = df30_done.groupby("Date")["Close"].last().sort_index()
+    if len(daily_close) >= 6:
+        rv = daily_close.pct_change().dropna().tail(LOOKBACK_DAYS).std() * np.sqrt(252)
+        lev = float(np.clip(TARGET_ANN_VOL / rv, 0.25, MAX_LEVERAGE)) if pd.notna(rv) and rv > 0 else 1.0
+    else:
+        lev = 1.0
+
+    low_band = ref_close * (1.0 + float(sigmas.min()))
+    high_band = ref_close * (1.0 + float(sigmas.max()))
+    b1000 = ref_close * (1.0 + float(sigmas["10:00"])) if "10:00" in sigmas.index else None
+    last_dif = float(df30_done.iloc[-1]["MACD_DIF"]) if pd.notna(df30_done.iloc[-1]["MACD_DIF"]) else None
+
+    return {
+        "lev": lev,
+        "est_shares": int((capital * lev) // ref_close),
+        "low_band": low_band,
+        "high_band": high_band,
+        "b1000": b1000,
+        "last_dif": last_dif,
+    }
+
+
+def _rsi_status_text(rsi_val: float) -> str:
+    if not pd.notna(rsi_val):
+        return "数据不足"
+    if rsi_val < 10.0:
+        return f"<code>{rsi_val:.1f}</code>（已进入 &lt;10 抄底区）"
+    gap = rsi_val - 10.0
+    if rsi_val < 20.0:
+        return f"<code>{rsi_val:.1f}</code>（距 &lt;10 仅差 {gap:.1f}，留意急跌）"
+    return f"<code>{rsi_val:.1f}</code>（距 &lt;10 还差 {gap:.1f}，偏强）"
+
+
+def _format_2c_preview(est: dict, heading: str) -> str:
+    if not est:
+        return f"<b>{heading}：</b>数据预热中，盘中以实时看板为准"
+    dif_val = est.get("last_dif")
+    dif_str = (
+        f"<code>{dif_val:+.2f}</code>（{'&gt;0 偏强' if dif_val > 0 else '≤0 暂偏弱'}）"
+        if dif_val is not None
+        else "N/A"
+    )
+    line_1030 = f"• 10:30 首检参考：<code>${est['b1000']:.2f}</code>\n" if est.get("b1000") is not None else ""
+    return (
+        f"<b>{heading}（若平开）：</b>\n"
+        f"{line_1030}"
+        f"• 全天参考突破区间：<code>${est['low_band']:.2f} – ${est['high_band']:.2f}</code>\n"
+        f"• 预计动态仓位：<code>{est['lev']:.2f}x</code>（约 <code>{est['est_shares']} 股</code>）\n"
+        f"• 最新 30m MACD DIF：{dif_str}\n"
+        "<i>注：若次日跳空高开或盘中波动变化，2C 实际买点会随开盘价和 VWAP 动态调整。</i>"
+    )
+
+
+def run():
     capital = float(os.getenv("ACCOUNT_CAPITAL") or "100000")
 
     if os.getenv("SEND_TEST", "").lower() == "true":
         send_telegram(
-            "🚀 <b>Alpha-SPY 双引擎（3A + 2C·动能升级版）测试成功</b>\n\n"
+            "🚀 <b>Alpha-SPY 双引擎（报平安升级版）测试成功</b>\n\n"
             f"设定资金：<code>${capital:,.0f}</code>\n"
-            "• <b>3A（优先）</b>：日线 RSI(2)&lt;10 次日开盘买（1x 无杠杆），站上 SMA5 次日开盘卖\n"
-            "• <b>2C（闲置资金）</b>：30m 突破+VWAP+<b>MACD(12,26) DIF&gt;0</b> 买，挂 OCO 止盈 +0.8% / 止损 -0.4%，15:30 全卖\n\n"
-            "后续触发买卖信号将第一时间推送到这里。"
+            "• <b>响铃提醒</b>：3A 买卖预告/开盘提醒、2C 买卖与清仓信号、异常告警\n"
+            "• <b>静默打卡</b>：空仓/持仓期间每日 09:10 与 16:10（美东）无声报平安\n"
+            "• <b>快捷按钮</b>：点下方按钮直达手机看板或运行日志",
+            silent=False,
+            buttons=_default_buttons(),
         )
         print("✅ 测试消息已发送。")
         return
@@ -81,8 +176,9 @@ def main():
 
     action_3a = res_3a["next_action"]
     sig_date = str(res_3a["last_done_date"])
+    est_2c = _estimate_next_2c(df30_done, res_3a["last_close"], capital)
 
-    # ================= A. 3A 盘后预告（美东 16:00 后） =================
+    # ================= A. 盘后推送（美东 16:00 后，有信号响铃，无信号静默报平安） =================
     if res_3a["is_closed_today"] and res_3a["last_done_date"] == res_3a["today_date"]:
         if action_3a == "BUY_3A":
             _push_once(
@@ -94,6 +190,7 @@ def main():
                 f"<b>参考收盘价：</b><code>${res_3a['last_close']:.2f}</code>\n"
                 "<b>提醒：</b>3A 持仓期间 <b>2C 日内策略自动暂停</b>，直到收盘站上 5 日均线后再卖出。\n"
                 "<i>注：如遇法定节假日休市，顺延至下一个开市日。</i>",
+                silent=False,
             )
         elif action_3a == "SELL_3A" and res_3a["today_3a_entry"] is not None:
             en = res_3a["today_3a_entry"]
@@ -106,9 +203,38 @@ def main():
                 f"<b>操作：</b>下一个交易日美东 <code>09:30</code> 开盘卖出全部 <code>{en['shares']} 股</code> SPY\n"
                 f"<b>参考买入价：</b><code>${en['entry_px']:.2f}</code> | <b>预计盈亏：</b><code>${est_pnl:+.2f}</code>\n"
                 "<b>提醒：</b>卖出后资金回到空仓，<b>2C 日内策略将恢复待命</b>。",
+                silent=False,
+            )
+        elif action_3a == "HOLD_3A" and res_3a["today_3a_entry"] is not None:
+            en = res_3a["today_3a_entry"]
+            float_pnl = (res_3a["last_close"] - en["entry_px"]) * en["shares"]
+            float_ret = (res_3a["last_close"] / en["entry_px"] - 1.0) * 100.0
+            gap_sma = res_3a["last_sma5"] - res_3a["last_close"]
+            _push_once(
+                state,
+                f"DAILY_CLOSE_{sig_date}",
+                f"🟦 <b>【每日收盘报平安】{sig_date} · 3A 持仓中</b>\n\n"
+                f"<b>SPY 收盘：</b><code>${res_3a['last_close']:.2f}</code> | <b>5日均线：</b><code>${res_3a['last_sma5']:.2f}</code>\n"
+                f"<b>持仓：</b><code>{en['shares']} 股</code>（成本 <code>${en['entry_px']:.2f}</code>）\n"
+                f"<b>参考浮盈：</b><code>${float_pnl:+.2f}</code>（<code>{float_ret:+.2f}%</code>）\n"
+                f"<b>离卖出线：</b>还差 <code>${max(gap_sma, 0.0):.2f}</code> 站上 5 日均线\n"
+                "<b>明日 2C：</b>继续暂停运行（静音打卡，无操作）",
+                silent=True,
+            )
+        else:
+            sma_str = f"${res_3a['last_sma5']:.2f}" if pd.notna(res_3a["last_sma5"]) else "N/A"
+            _push_once(
+                state,
+                f"DAILY_CLOSE_{sig_date}",
+                f"📋 <b>【每日收盘报平安】{sig_date} · 空仓观望</b>\n\n"
+                f"<b>SPY 收盘：</b><code>${res_3a['last_close']:.2f}</code> | <b>5日均线：</b><code>{sma_str}</code>\n"
+                f"<b>3A 抄底进度：</b>RSI(2) = {_rsi_status_text(res_3a['last_rsi2'])}\n\n"
+                f"{_format_2c_preview(est_2c, '明日 2C 参考突破位')}\n\n"
+                "<i>机器人正常运行中（静音打卡，明天无需手动操作）。</i>",
+                silent=True,
             )
 
-    # ================= B. 3A 盘前提醒（美东 09:00-09:29） =================
+    # ================= B. 盘前推送（美东 09:00-09:29，有信号响铃，无信号静默早报） =================
     if now_ny.weekday() < 5 and "09:00" <= time_str <= "09:29":
         if action_3a == "BUY_3A":
             _push_once(
@@ -119,6 +245,7 @@ def main():
                 f"<b>建议买入：</b>约 <code>{res_3a['est_buy_shares']} 股</code>（1x 无杠杆，参考价 <code>${res_3a['last_close']:.2f}</code>）\n"
                 "<b>今日 2C 状态：</b>暂停运行。\n"
                 "<i>注：如遇美股法定节假日休市请忽略。</i>",
+                silent=False,
             )
         elif action_3a == "SELL_3A" and res_3a["today_3a_entry"] is not None:
             en = res_3a["today_3a_entry"]
@@ -130,9 +257,30 @@ def main():
                 f"<b>操作：</b>开盘卖出全部 <code>{en['shares']} 股</code> SPY（参考买入价 <code>${en['entry_px']:.2f}</code>）\n"
                 "<b>后续：</b>卖完即恢复现金空仓，今日 10:30–15:00 如出现 2C 信号会继续推送。\n"
                 "<i>注：如遇美股法定节假日休市请忽略。</i>",
+                silent=False,
+            )
+        elif action_3a == "HOLD_3A" and res_3a["today_3a_entry"] is not None:
+            en = res_3a["today_3a_entry"]
+            _push_once(
+                state,
+                f"DAILY_OPEN_{today_str}",
+                f"☀️ <b>【盘前早报】{today_str} · 3A 持仓继续</b>\n\n"
+                f"今日无需开盘操作，持有 <code>{en['shares']} 股</code>（成本 <code>${en['entry_px']:.2f}</code>），2C 暂停。\n"
+                f"<i>参考前日({sig_date})收盘 ${res_3a['last_close']:.2f} | 5日均线 ${res_3a['last_sma5']:.2f}</i>",
+                silent=True,
+            )
+        else:
+            _push_once(
+                state,
+                f"DAILY_OPEN_{today_str}",
+                f"☀️ <b>【盘前早报】{today_str} · 正常待命</b>\n\n"
+                f"<b>3A 状态：</b>空仓（{sig_date} RSI(2) = {_rsi_status_text(res_3a['last_rsi2'])}）\n\n"
+                f"{_format_2c_preview(est_2c, '今日 2C 盘中参考')}\n\n"
+                "<i>盘中 10:01–15:31 每半小时自动巡检；如遇美股法定节假日休市请忽略。</i>",
+                silent=True,
             )
 
-    # ================= C. 2C 日内信号（仅当今日开市且 3A 未持仓） =================
+    # ================= C. 2C 日内信号（仅当今日开市且 3A 未持仓，全部响铃） =================
     if res_3a["today_has_bars"]:
         res_2c = replay_2c(
             df5_all,
@@ -173,7 +321,7 @@ def main():
                         f"<b>本笔参考盈亏：</b><code>${ev['pnl']:+.2f}</code>\n"
                         "<i>若你在券商挂好的 OCO 单已自动成交，请忽略此条。</i>"
                     )
-                _push_once(state, ev["id"], msg)
+                _push_once(state, ev["id"], msg, silent=False)
         dif_str = f"{res_2c['macd_dif']:+.2f}" if res_2c.get("macd_dif") is not None else "N/A"
         print(
             f"[{today_str} {time_str} 美东] 3A={action_3a}(持仓={res_3a['today_3a_holding']}) | "
@@ -183,6 +331,25 @@ def main():
         print(f"[{today_str} {time_str} 美东] 今日尚未开盘或休市 | 3A下步={action_3a} | RSI2({sig_date})={res_3a['last_rsi2']:.1f}")
 
     save_state(state)
+
+
+def main():
+    try:
+        run()
+    except Exception as e:
+        print(f"❌ 运行异常: {e}\n{traceback.format_exc()}")
+        try:
+            short_err = html.escape(str(e)[:400])
+            send_telegram(
+                "⚠️ <b>Alpha-SPY 机器人运行异常</b>\n\n"
+                f"<code>{short_err}</code>\n\n"
+                "请点下方按钮查看 GitHub Actions 报错日志。",
+                silent=False,
+                buttons=[[{"text": "⚙️ 查看报错日志", "url": ACTIONS_URL}]],
+            )
+        except Exception:
+            pass
+        raise
 
 
 if __name__ == "__main__":
