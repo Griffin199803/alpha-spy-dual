@@ -51,10 +51,10 @@ def main():
 
     if os.getenv("SEND_TEST", "").lower() == "true":
         send_telegram(
-            "🚀 <b>Alpha-SPY 双引擎（3A + 2C）测试成功</b>\n\n"
+            "🚀 <b>Alpha-SPY 双引擎（3A + 2C·动能升级版）测试成功</b>\n\n"
             f"设定资金：<code>${capital:,.0f}</code>\n"
             "• <b>3A（优先）</b>：日线 RSI(2)&lt;10 次日开盘买（1x 无杠杆），站上 SMA5 次日开盘卖\n"
-            "• <b>2C（闲置资金）</b>：30m 突破+VWAP 买，券商挂 OCO 止盈 +0.8% / 止损 -0.4%，15:30 全卖\n\n"
+            "• <b>2C（闲置资金）</b>：30m 突破+VWAP+<b>MACD(12,26) DIF&gt;0</b> 买，挂 OCO 止盈 +0.8% / 止损 -0.4%，15:30 全卖\n\n"
             "后续触发买卖信号将第一时间推送到这里。"
         )
         print("✅ 测试消息已发送。")
@@ -151,6 +151,7 @@ def main():
                     msg = (
                         "🟢 <b>【2C 日内买入】立即买 SPY + 挂 OCO 单</b>\n\n"
                         f"<b>触发时间（美东）：</b>{ev['time_str']}\n"
+                        f"<b>动能确认：</b>30m MACD DIF = <code>{ev['macd_dif']:+.2f}</code>（&gt; 0）\n"
                         f"<b>参考买入价：</b><code>${ev['price']:.2f}</code>（当前最新：<code>${latest_px:.2f}</code>）\n"
                         f"<b>建议买入：</b><code>{ev['shares']} 股</code>（动态仓位 {ev['leverage']:.2f}x）\n\n"
                         "<b>买完立刻去券商挂 OCO 单（然后可关软件）：</b>\n"
@@ -173,9 +174,10 @@ def main():
                         "<i>若你在券商挂好的 OCO 单已自动成交，请忽略此条。</i>"
                     )
                 _push_once(state, ev["id"], msg)
+        dif_str = f"{res_2c['macd_dif']:+.2f}" if res_2c.get("macd_dif") is not None else "N/A"
         print(
             f"[{today_str} {time_str} 美东] 3A={action_3a}(持仓={res_3a['today_3a_holding']}) | "
-            f"2C={res_2c['status']} | 现价=${res_3a['latest_price']:.2f}"
+            f"2C={res_2c['status']} | DIF={dif_str} | 现价=${res_3a['latest_price']:.2f}"
         )
     else:
         print(f"[{today_str} {time_str} 美东] 今日尚未开盘或休市 | 3A下步={action_3a} | RSI2({sig_date})={res_3a['last_rsi2']:.1f}")
